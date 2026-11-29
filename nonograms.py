@@ -1,5 +1,9 @@
 import itertools
+import os
+import re
+import shutil
 import subprocess
+import time
 from argparse import ArgumentParser
 
 
@@ -104,13 +108,64 @@ def write_to_file(output_name, num_vars, cnf):
         file.writelines(" ".join(clause) + " 0\n" for clause in cnf)
 
 
+def print_cnf(num_vars, cnf):
+    print(f"p cnf {num_vars} {len(cnf)}")
+    for clause in cnf:
+        print(" ".join(clause) + " 0")
+
+
 def call_sat_solver(binary, file_input, verbosity=1):
+    if os.path.sep in binary or os.path.exists(binary):
+        solver_cmd = binary
+    elif os.path.exists(f"./{binary}"):
+        solver_cmd = f"./{binary}"
+    else:
+        solver_cmd = shutil.which(binary) or f"./{binary}"
+
     return subprocess.run(
-        [f"./{binary}", "-model", f"-verb={verbosity}", file_input],
+        [solver_cmd, "-model", f"-verb={verbosity}", file_input],
         check=False,
         stdout=subprocess.PIPE,
         text=True,
     )
+
+
+def parse_solver_stats(solver_stdout):
+    stats = {}
+    patterns = {
+        "restarts": r"c\s+restarts\s*:\s*(\S+)",
+        "conflicts": r"c\s+conflicts\s*:\s*(\S+)",
+        "decisions": r"c\s+decisions\s*:\s*(\S+)",
+        "propagations": r"c\s+propagations\s*:\s*(\S+)",
+        "cpu_time": r"c\s+CPU time\s*:\s*(\S+\s*s)",
+    }
+    for key, pattern in patterns.items():
+        match = re.search(pattern, solver_stdout)
+        if match:
+            stats[key] = match.group(1)
+    return stats
+
+
+def print_stats(
+    rows_cnt,
+    cols_cnt,
+    num_vars,
+    num_clauses,
+    encode_time,
+    solve_time=None,
+    solver_stdout=None,
+):
+    print("--- Statistics ---")
+    print(f"Grid size    : {rows_cnt}x{cols_cnt}")
+    print(f"Variables    : {num_vars}")
+    print(f"Clauses      : {num_clauses}")
+    print(f"Encoding time: {encode_time:.4f}s")
+    if solve_time is not None:
+        print(f"Solver time  : {solve_time:.4f}s")
+    if solver_stdout:
+        for key, value in parse_solver_stats(solver_stdout).items():
+            label = key.replace("_", " ").capitalize()
+            print(f"{label:<13}: {value}")
 
 
 def print_solution(solver_stdout, rows_cnt, cols_cnt):
@@ -128,6 +183,7 @@ def print_solution(solver_stdout, rows_cnt, cols_cnt):
         print("No model found in solver output.")
         return
 
+    print("SATISFIABLE")
     # Print grid: '█' for positive variable, ' ' for negative
     for r in range(rows_cnt):
         row_str = "".join(
@@ -137,24 +193,67 @@ def print_solution(solver_stdout, rows_cnt, cols_cnt):
 
 
 if __name__ == "__main__":
-    parser = ArgumentParser(description="Nonogram to DIMACS CNF generator")
-    parser.add_argument("input", help="Path to nonogram instance file")
+    parser = ArgumentParser(description="Nonogram to DIMACS CNF generator and solver")
+    parser.add_argument("input", nargs="?", help="Path to nonogram instance file")
     parser.add_argument(
         "-o", "--output", default="temporary.cnf", help="Output DIMACS file"
     )
     parser.add_argument(
         "-s", "--solver", help="Optional SAT solver binary name (e.g. glucose)"
     )
+    parser.add_argument(
+        "-v",
+        "--verb",
+        type=int,
+        choices=[0, 1],
+        default=1,
+        help="Verbosity of the SAT solver (0 or 1)",
+    )
+    parser.add_argument(
+        "--print-cnf",
+        action="store_true",
+        help="Print the constructed DIMACS CNF formula to stdout",
+    )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print basic encoding and solver statistics",
+    )
     args = parser.parse_args()
 
-    r_cnt, c_cnt, r_clues, c_clues = parse_input(args.input)
-    print("Building CNF file")
+    input_path = args.input
+    if not input_path:
+        parser.error("the following arguments are required: input (or -i/--input)")
+
+    r_cnt, c_cnt, r_clues, c_clues = parse_input(input_path)
+
+    t0 = time.perf_counter()
     num_vars, cnf = build_cnf_poly(r_cnt, c_cnt, r_clues, c_clues)
-    print("Writing CNF file")
+    encode_time = time.perf_counter() - t0
+
     write_to_file(args.output, num_vars, cnf)
 
+    if args.print_cnf:
+        print_cnf(num_vars, cnf)
+
+    solve_time = None
+    solver_stdout = None
     if args.solver:
-        print("Calling sat solver")
-        res = call_sat_solver(args.solver, args.output)
-        print(res.stdout)
-        print_solution(res.stdout, r_cnt, c_cnt)
+        t1 = time.perf_counter()
+        res = call_sat_solver(args.solver, args.output, args.verb)
+        solve_time = time.perf_counter() - t1
+        solver_stdout = res.stdout
+        if args.verb == 1 and solver_stdout:
+            print(solver_stdout)
+        print_solution(solver_stdout, r_cnt, c_cnt)
+
+    if args.stats:
+        print_stats(
+            r_cnt,
+            c_cnt,
+            num_vars,
+            len(cnf),
+            encode_time,
+            solve_time=solve_time,
+            solver_stdout=solver_stdout,
+        )
